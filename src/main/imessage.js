@@ -9,6 +9,11 @@
 // When the Mac and the phone share an Apple ID, the user's texts land in their chat with themselves,
 // some marked "sent by me", and so do JARVIS's own replies. Every reply therefore ends with an
 // invisible marker and is remembered, and neither is ever read back as a command: no reply loops.
+//
+// A text sent to the user's own number from this Mac some other way (an agent's own AppleScript)
+// has no marker and was never remembered, yet it also comes back as received. That echo is the
+// only received text without message_summary_info: texts that arrive from a phone always carry it.
+// So a received row without it is the Mac hearing itself, and is never read as a command either.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -24,8 +29,10 @@ const DUPLICATE_MS = 30000;      // the same text twice this quickly: one text s
 const ONE_TO_ONE = 45;           // chat.style of a chat with one person (43 is a group)
 
 // New texts since a ROWID. Tapbacks, edits and group events (associated_message_type, item_type) are left out.
-const NEW_ROWS = (after) => `SELECT m.ROWID AS id, m.is_from_me AS fromMe, m.text AS text, hex(m.attributedBody) AS body,
-  h.id AS sender, c.chat_identifier AS chat, c.style AS style
+// echo: a received text sent from this Mac (see above); 0 where chat.db has no message_summary_info column.
+const NEW_ROWS = (after, summary) => `SELECT m.ROWID AS id, m.is_from_me AS fromMe, m.text AS text, hex(m.attributedBody) AS body,
+  h.id AS sender, c.chat_identifier AS chat, c.style AS style,
+  ${summary ? '(m.is_from_me = 0 AND m.message_summary_info IS NULL)' : '0'} AS echo
   FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id
   LEFT JOIN handle h ON h.ROWID = m.handle_id
   WHERE m.ROWID > ${after} AND m.associated_message_type = 0 AND m.item_type = 0 ORDER BY m.ROWID LIMIT 50;`;
@@ -100,8 +107,10 @@ function fromUser(row, { handles, sameAppleId }) {
   if (!row || Number(row.style) !== ONE_TO_ONE) return '';
   if (!handles.some((h) => sameHandle(h, row.chat))) return '';
   if (Number(row.fromMe)) { if (!sameAppleId) return ''; } else if (!handles.some((h) => sameHandle(h, row.sender))) return '';
-  const raw = row.text || textFromBody(row.body ? Buffer.from(String(row.body), 'hex') : null);
-  if (String(raw).includes(MARKER)) return '';     // one of JARVIS's own replies
+  const fromBody = textFromBody(row.body ? Buffer.from(String(row.body), 'hex') : null);
+  const raw = row.text || fromBody;
+  // One of JARVIS's own replies. Messages drops the marker from `text` but keeps it in attributedBody.
+  if (String(raw).includes(MARKER) || fromBody.includes(MARKER)) return '';
   return String(raw).replace(/￼/g, '').trim();
 }
 
@@ -120,6 +129,7 @@ class IMessage extends EventEmitter {
     this.handles = (cfg.imessageHandles || []).filter(Boolean);
     this.sameAppleId = false;
     this.last = -1;
+    this.summary = false;  // chat.db has message_summary_info, which tells this Mac's own sends apart
     this.sent = [];        // [normalised text, time] of recent replies, to know them when they come back
     this.seen = [];        // [normalised text, time] of recent texts taken, to take each only once
     this.queue = [];
@@ -177,15 +187,17 @@ class IMessage extends EventEmitter {
     if (!this.changed()) return;
     if (this.last < 0) {
       // Start from now: texts from before JARVIS started are not replayed.
-      const rows = await this.query('SELECT IFNULL(MAX(ROWID), 0) AS id FROM message;');
-      if (rows) this.last = Number(rows[0] && rows[0].id) || 0;
+      const rows = await this.query(`SELECT IFNULL(MAX(ROWID), 0) AS id,
+        (SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = 'message_summary_info') AS summary FROM message;`);
+      if (rows) { this.last = Number(rows[0] && rows[0].id) || 0; this.summary = Number(rows[0] && rows[0].summary) > 0; }
       return;
     }
-    const rows = await this.query(NEW_ROWS(Math.floor(this.last)));
+    const rows = await this.query(NEW_ROWS(Math.floor(this.last), this.summary));
     for (const row of rows || []) {
       this.last = Math.max(this.last, Number(row.id) || 0);
       const text = fromUser(row, this);
       if (!text) continue;
+      if (Number(row.echo)) { log('imessage: skipped a text this Mac sent, coming back'); continue; }
       if (this.isEcho(text)) { log('imessage: skipped one of my own replies'); continue; }
       if (this.isDuplicate(text)) continue;
       log(`imessage: text '${text.slice(0, 80)}'`);

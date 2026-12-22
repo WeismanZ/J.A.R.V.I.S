@@ -65,6 +65,8 @@ test('JARVIS\'s own replies are never read back as commands', () => {
     for (const fromMe of [0, 1]) {
       assert.equal(fromUser(row({ fromMe, text: `It is sunny.${MARKER}` }), { handles: ME, sameAppleId }), '');
       assert.equal(fromUser(row({ fromMe, text: null, body: body(`It is sunny.${MARKER}`).toString('hex') }), { handles: ME, sameAppleId }), '');
+      // As Messages stores it: the marker dropped from `text`, kept in attributedBody.
+      assert.equal(fromUser(row({ fromMe, text: 'It is sunny.', body: body(`It is sunny.${MARKER}`).toString('hex') }), { handles: ME, sameAppleId }), '');
     }
   }
 });
@@ -160,6 +162,38 @@ test('polling chat.db turns the user\'s new texts into turns, and nothing else',
   assert.deepEqual(turns, [['what time is it', 'imessage', '+15551234567']], 'one turn at a time; the next waits');
   assert.deepEqual(im.queue, [['+15551234567', 'and the weather?']]);
   assert.equal(im.status, 'on');
+});
+
+// The user's own number gets every text twice: "sent by me" and received. A text typed on the phone
+// arrives with message_summary_info; the echo of a text sent from this Mac by script has none.
+test('a text this Mac sent to the user\'s number is not read back when it arrives; the user\'s own texts are', { skip: !sqlite }, async () => {
+  const db = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-im-')), 'chat.db');
+  const sql = (s) => { const r = spawnSync(sqlite, [db, s], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  sql(`CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+    CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT, style INTEGER);
+    CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, handle_id INTEGER, is_from_me INTEGER,
+      associated_message_type INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, message_summary_info BLOB);
+    CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+    INSERT INTO handle VALUES (1, '+15551234567');
+    INSERT INTO chat VALUES (1, '+15551234567', 45);`);
+  const orch = new EventEmitter();
+  orch.isIdle = true;
+  const turns = [];
+  orch.handle = (text) => turns.push(text);
+  const im = new IMessage({ imessageHandles: ['+15551234567'] }, orch, { db, sqlite });
+  await im.check();
+  assert.equal(im.summary, true);
+  sql(`INSERT INTO message (ROWID, text, handle_id, is_from_me, message_summary_info) VALUES
+      (1, 'A few questions for your trip', 1, 1, X'00'),
+      (2, 'A few questions for your trip', 1, 0, NULL),
+      (3, 'Hello Jarvis', 1, 1, X'00'),
+      (4, 'Hello Jarvis', 1, 0, X'00');
+    INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4);`);
+  im.stamp = '';
+  await im.check();
+  im.stop();
+  assert.deepEqual(turns, ['Hello Jarvis'], 'the echo is dropped, the user\'s text is not');
+  assert.deepEqual(im.queue, []);
 });
 
 test('an unreadable chat.db is reported once, as a missing permission, without crashing', { skip: !sqlite }, async () => {
