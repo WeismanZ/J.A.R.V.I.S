@@ -73,6 +73,16 @@ function shellPath() {
   return [...seen].join(':');
 }
 
+/** `p` with ~/.local/bin on the end when that folder exists and `p` lacks it. Installers (Claude Code's,
+ *  pipx, uv) and hand-placed tools like ffmpeg live there, and it is often only added to PATH in
+ *  ~/.zshrc, which a login shell skips. An empty `p` is left alone: it means "keep the inherited PATH". */
+function withUserBin(p, home = C.HOME) {
+  if (!p || process.platform === 'win32') return p;
+  const bin = path.join(home, '.local', 'bin');
+  if (p.split(path.delimiter).includes(bin) || !fs.existsSync(bin)) return p;
+  return `${p}${path.delimiter}${bin}`;
+}
+
 let loginPath;               // undefined until the first call
 function env(extra = {}) {
   if (loginPath === undefined) {
@@ -82,7 +92,7 @@ function env(extra = {}) {
     else { loginPath = shellPath() || FALLBACK_PATH; try { if (loginPath && process.platform !== 'win32') fs.writeFileSync(PATH_CACHE, loginPath, { mode: 0o600 }); } catch {} }
   }
   // An empty value means "leave the inherited PATH alone".
-  return { ...process.env, ...(loginPath ? { PATH: loginPath } : {}), ...extra };
+  return { ...process.env, ...(loginPath ? { PATH: withUserBin(loginPath) } : {}), ...extra };
 }
 
 /** Absolute path to `name` on PATH, or null. Done in-process: there is no
@@ -223,4 +233,4 @@ function initPaths(appDir) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hhmm = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 
-module.exports = { log, env, which, findClaude, claudeLocations, run, jsonLines, clean, cutSources, SOURCES_START, paths, initPaths, sleep, hhmm };
+module.exports = { log, env, withUserBin, which, findClaude, claudeLocations, run, jsonLines, clean, cutSources, SOURCES_START, paths, initPaths, sleep, hhmm };
