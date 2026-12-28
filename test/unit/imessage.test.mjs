@@ -196,6 +196,46 @@ test('a text this Mac sent to the user\'s number is not read back when it arrive
   assert.deepEqual(im.queue, []);
 });
 
+// Messages reloading the chat from iCloud adds old texts again as new rows (seen on 23 December 2026:
+// yesterday's "Yes" was taken as an approval, and every old text got a reply).
+test('old texts that Messages loads again are not commands; new ones are', { skip: !sqlite }, async () => {
+  const db = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-im-')), 'chat.db');
+  const sql = (s) => { const r = spawnSync(sqlite, [db, s], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  sql(`CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+    CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT, style INTEGER);
+    CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, handle_id INTEGER, is_from_me INTEGER,
+      associated_message_type INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, message_summary_info BLOB, date INTEGER);
+    CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+    INSERT INTO handle VALUES (1, '+15551234567');
+    INSERT INTO chat VALUES (1, '+15551234567', 45);`);
+  const orch = new EventEmitter();
+  orch.isIdle = true;
+  const turns = [];
+  orch.handle = (text) => turns.push(text);
+  const im = new IMessage({ imessageHandles: ['+15551234567'] }, orch, { db, sqlite });
+  await im.check();
+  assert.equal(im.dated, true);
+  const apple = (minutesAgo) => BigInt(Math.floor(Date.now() / 1000) - minutesAgo * 60 - 978307200) * 1000000000n;
+  const recent = apple(1);
+  const add = (id, text, date) => sql(`INSERT INTO message (ROWID, text, handle_id, is_from_me, message_summary_info, date)
+    VALUES (${id}, '${text}', 1, 0, X'00', ${date}); INSERT INTO chat_message_join VALUES (1, ${id});`);
+  add(1, 'Yes', apple(12 * 60));
+  add(2, 'Where is Barry', apple(11));
+  add(3, 'old, in seconds', apple(60) / 1000000000n);
+  add(4, 'what time is it', recent);
+  im.stamp = '';
+  await im.check();
+  assert.deepEqual(turns, ['what time is it']);
+  im.dispatching = false;
+  im.seen = [];                      // past the half minute in which any repeat is dropped
+  add(5, 'what time is it', recent);
+  im.stamp = '';
+  await im.check();
+  im.stop();
+  assert.deepEqual(turns, ['what time is it'], 'a reloaded copy of a text just answered');
+  assert.deepEqual(im.queue, []);
+});
+
 test('an unreadable chat.db is reported once, as a missing permission, without crashing', { skip: !sqlite }, async () => {
   const im = new IMessage({ imessageHandles: ME }, new EventEmitter(), { db: path.join(os.tmpdir(), 'no-such-dir-jarvis', 'chat.db'), sqlite });
   const statuses = [];
