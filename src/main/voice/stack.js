@@ -17,7 +17,7 @@ const net = require('net');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 const EventEmitter = require('events');
-const { log, paths } = require('../util');
+const { log, paths, env } = require('../util');
 const C = require('../config');
 
 // The voice's processes, so a JARVIS that was killed (and couldn't stop them) has them stopped next start.
@@ -186,8 +186,8 @@ class VoiceStack extends EventEmitter {
     const w = where();
     this.spawnLogged('speaches', w.speachesPython, ['-m', 'uvicorn', '--factory', '--host', '127.0.0.1', '--port', String(this.cfg.speechPort), 'speaches.main:create_app'], {
       cwd: w.speaches,
-      env: {
-        ...process.env,
+      // The login-shell PATH: Speaches runs ffmpeg to decode audio, and an app launched from Finder has a bare one.
+      env: env({
         ENABLE_UI: 'false',            // its web UI also calls gradio.app at start
         GRADIO_ANALYTICS_ENABLED: 'False',
         LOG_LEVEL: 'warning',
@@ -195,7 +195,7 @@ class VoiceStack extends EventEmitter {
         TTS_MODEL_TTL: '-1',
         WHISPER__COMPUTE_TYPE: 'int8',
         PRELOAD_MODELS: JSON.stringify([STT_MODEL, TTS_MODEL]),
-      },
+      }),
     }, (line) => {
       // Speaches logs a harmless error on every transcription (its issue #585) and macOS chatter; the rest is kept.
       if (/GET \/health|Unexpected streaming transcription|Context leak|CoreMLExecutionProvider|model-index|Fetching \d+ files|"POST \/v1\/audio/.test(line)) return;

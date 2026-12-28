@@ -55,6 +55,17 @@ test('env() keeps the inherited environment and a usable PATH', () => {
   assert.ok(e.PATH.split(path.delimiter).filter(Boolean).length >= 1);
 });
 
+test('withUserBin() adds ~/.local/bin, which a login shell misses when only ~/.zshrc sets it', (t) => {
+  if (process.platform === 'win32') return t.skip('no login shell PATH on Windows');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-home-'));
+  const bin = path.join(home, '.local', 'bin');
+  assert.equal(util.withUserBin('/usr/bin:/bin', home), '/usr/bin:/bin', 'not there: left out');
+  fs.mkdirSync(bin, { recursive: true });
+  assert.equal(util.withUserBin('/usr/bin:/bin', home), `/usr/bin:/bin:${bin}`);
+  assert.equal(util.withUserBin(`${bin}:/usr/bin`, home), `${bin}:/usr/bin`, 'already there: not added twice');
+  assert.equal(util.withUserBin('', home), '', 'empty keeps the inherited PATH');
+});
+
 test('initPaths points at the venv layout of this platform', () => {
   const win = process.platform === 'win32';
   const p = util.initPaths(ROOT);
