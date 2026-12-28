@@ -14,6 +14,9 @@
 // has no marker and was never remembered, yet it also comes back as received. That echo is the
 // only received text without message_summary_info: texts that arrive from a phone always carry it.
 // So a received row without it is the Mac hearing itself, and is never read as a command either.
+//
+// Messages can also reload a chat from iCloud, which adds yesterday's texts again as new rows. So the
+// time a text was sent decides whether it is new, not only its row: an old "yes" must not approve anything.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -26,13 +29,16 @@ const RETRY_MS = 60000;          // chat.db unreadable (no Full Disk Access): lo
 const MARKER = '⁣';         // INVISIBLE SEPARATOR at the end of every reply: JARVIS wrote this
 const ECHO_MS = 10 * 60000;      // a reply that comes back this long after it went out is still JARVIS's
 const DUPLICATE_MS = 30000;      // the same text twice this quickly: one text seen as sent and as received
+const LATE_MS = 10 * 60000;      // a text sent longer ago than this is history, not a new command
 const ONE_TO_ONE = 45;           // chat.style of a chat with one person (43 is a group)
 
 // New texts since a ROWID. Tapbacks, edits and group events (associated_message_type, item_type) are left out.
 // echo: a received text sent from this Mac (see above); 0 where chat.db has no message_summary_info column.
-const NEW_ROWS = (after, summary) => `SELECT m.ROWID AS id, m.is_from_me AS fromMe, m.text AS text, hex(m.attributedBody) AS body,
+// sent: when it was sent, in Unix seconds (chat.db counts from 2001, in nanoseconds, or seconds on old rows); null if unknown.
+const SENT = '(CASE WHEN m.date > 1000000000000 THEN m.date / 1000000000 WHEN m.date > 0 THEN m.date END + 978307200)';
+const NEW_ROWS = (after, summary, dated) => `SELECT m.ROWID AS id, m.is_from_me AS fromMe, m.text AS text, hex(m.attributedBody) AS body,
   h.id AS sender, c.chat_identifier AS chat, c.style AS style,
-  ${summary ? '(m.is_from_me = 0 AND m.message_summary_info IS NULL)' : '0'} AS echo
+  ${summary ? '(m.is_from_me = 0 AND m.message_summary_info IS NULL)' : '0'} AS echo, ${dated ? SENT : 'NULL'} AS sent
   FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id
   LEFT JOIN handle h ON h.ROWID = m.handle_id
   WHERE m.ROWID > ${after} AND m.associated_message_type = 0 AND m.item_type = 0 ORDER BY m.ROWID LIMIT 50;`;
@@ -130,6 +136,8 @@ class IMessage extends EventEmitter {
     this.sameAppleId = false;
     this.last = -1;
     this.summary = false;  // chat.db has message_summary_info, which tells this Mac's own sends apart
+    this.dated = false;    // chat.db has message.date, which tells reloaded old texts from new ones
+    this.taken = [];       // [normalised text, sent time] of recent texts taken, to know a reloaded copy
     this.sent = [];        // [normalised text, time] of recent replies, to know them when they come back
     this.seen = [];        // [normalised text, time] of recent texts taken, to take each only once
     this.queue = [];
@@ -188,21 +196,38 @@ class IMessage extends EventEmitter {
     if (this.last < 0) {
       // Start from now: texts from before JARVIS started are not replayed.
       const rows = await this.query(`SELECT IFNULL(MAX(ROWID), 0) AS id,
-        (SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = 'message_summary_info') AS summary FROM message;`);
-      if (rows) { this.last = Number(rows[0] && rows[0].id) || 0; this.summary = Number(rows[0] && rows[0].summary) > 0; }
+        (SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = 'message_summary_info') AS summary,
+        (SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = 'date') AS dated FROM message;`);
+      if (rows) {
+        this.last = Number(rows[0] && rows[0].id) || 0;
+        this.summary = Number(rows[0] && rows[0].summary) > 0;
+        this.dated = Number(rows[0] && rows[0].dated) > 0;
+      }
       return;
     }
-    const rows = await this.query(NEW_ROWS(Math.floor(this.last), this.summary));
+    const rows = await this.query(NEW_ROWS(Math.floor(this.last), this.summary, this.dated));
     for (const row of rows || []) {
       this.last = Math.max(this.last, Number(row.id) || 0);
       const text = fromUser(row, this);
       if (!text) continue;
       if (Number(row.echo)) { log('imessage: skipped a text this Mac sent, coming back'); continue; }
+      if (this.isOld(text, row.sent)) { log('imessage: skipped an old text that Messages loaded again'); continue; }
       if (this.isEcho(text)) { log('imessage: skipped one of my own replies'); continue; }
       if (this.isDuplicate(text)) continue;
       log(`imessage: text '${text.slice(0, 80)}'`);
       this.enqueue(row.chat, text);
     }
+  }
+
+  /** Sent too long ago to be a new command, or a copy of a text already taken. sent: Unix seconds. */
+  isOld(text, sent) {
+    if (!sent) return false;
+    const now = Date.now(), at = Number(sent) * 1000, t = norm(text);
+    if (now - at > LATE_MS) return true;
+    this.taken = this.taken.filter(([, was]) => now - was <= LATE_MS);
+    if (this.taken.some(([s, was]) => s === t && Math.abs(was - at) <= 2000)) return true;
+    this.taken.push([t, at]);
+    return false;
   }
 
   /** A reply JARVIS sent, seen again in the self-chat. Each sent reply is matched once. */
